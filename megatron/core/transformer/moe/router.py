@@ -115,6 +115,11 @@ class Router(ABC, MegatronModule):
         self.calculate_per_token_loss = self.config.calculate_per_token_loss
         self.reset_parameters()
 
+        if self.config.moe_router_freeze_gate:
+            self.weight.requires_grad = False
+            if self.bias is not None:
+                self.bias.requires_grad = False
+
     def reset_parameters(self):
         """Reset the router parameters."""
         if self.config.perform_initialization:
@@ -229,7 +234,7 @@ class TopKRouter(Router):
         self.register_buffer("qb_logit_span", None, persistent=False)
         self.mtp_layer_number: Optional[int] = None
         self.is_hash_layer = False
-        self.register_buffer('tid2eid', None)
+        self.tid2eid = None
 
         self.enable_expert_bias = self.config.moe_router_enable_expert_bias
         if self.enable_expert_bias:
@@ -403,9 +408,9 @@ class TopKRouter(Router):
             )
             token_ids = torch.arange(self.config.hash_moe_vocab_size, device=self.weight.device)
             expert_offsets = torch.arange(self.topk, device=token_ids.device)
-            self.tid2eid = ((token_ids[:, None] + expert_offsets) % self.num_experts).to(
-                torch.int32
-            )
+            tid2eid = ((token_ids[:, None] + expert_offsets) % self.num_experts).to(torch.int32)
+            # parameter, not buffer: the sync gathers buffers as zeros, clobbering the engine table
+            self.tid2eid = torch.nn.Parameter(tid2eid, requires_grad=False)
 
         # Dynamic expert bias applies to learned top-k selection, not a fixed lookup table.
         self.enable_expert_bias = False
