@@ -840,6 +840,21 @@ def _normalize_slot_ids(
     return slot_ids
 
 
+def _ep_all_reduce_min(flag: bool, ep_group: dist.ProcessGroup) -> bool:
+    """Unanimous EP-wide boolean AND via ReduceOp.MIN (supports NCCL and Gloo)."""
+    if dist.get_world_size(ep_group) <= 1:
+        return bool(flag)
+    backend = dist.get_backend(ep_group)
+    device = (
+        torch.device("cuda", torch.cuda.current_device())
+        if backend == "nccl" and torch.cuda.is_available()
+        else torch.device("cpu")
+    )
+    ok = torch.tensor([1 if flag else 0], dtype=torch.int32, device=device)
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=ep_group)
+    return bool(ok.item() == 1)
+
+
 class _SymmNVLinkEPPool:
     """Multi-buffered symmetric pools and high-priority stream for one intra-node EP group."""
 
@@ -853,35 +868,52 @@ class _SymmNVLinkEPPool:
         key = raw_group.group_name
         if key in cls._pools:
             return cls._pools[key]
-        if not HAVE_SYMM_MEM:
-            cls._pools[key] = None
-            return None
         ep_size = dist.get_world_size(ep_group)
         ep_rank = dist.get_rank(ep_group)
-        dev_count = torch.cuda.device_count()
-        if ep_size <= 1 or ep_size > dev_count:
-            if ep_rank == 0:
+        if ep_size <= 1:
+            cls._pools[key] = None
+            return None
+        dev_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        local_eligible = bool(HAVE_SYMM_MEM and ep_size <= dev_count)
+        if not _ep_all_reduce_min(local_eligible, ep_group):
+            if not local_eligible or ep_rank == 0:
                 logger.warning(
-                    "[SymmNVLinkEP] disabled: ep_size=%d > visible device_count=%d "
-                    "(set RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1 for Ray intra-node EP).",
+                    "[SymmNVLinkEP] disabled on all EP ranks (have_symm_mem=%s, ep_size=%d, "
+                    "visible device_count=%d; set RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1 "
+                    "for Ray intra-node EP).",
+                    HAVE_SYMM_MEM,
                     ep_size,
                     dev_count,
                 )
             cls._pools[key] = None
             return None
+        pool: Optional[_SymmNVLinkEPPool] = None
+        init_exc: Optional[Exception] = None
         try:
             if hasattr(symm_mem, "set_signal_pad_size"):
                 symm_mem.set_signal_pad_size(max(symm_mem.get_signal_pad_size(), 64 * ep_size * 4))
             pool = cls(ep_group, raw_group, num_experts, hidden_size)
         except Exception as exc:
-            if ep_rank == 0:
+            init_exc = exc
+            pool = None
+        # Unanimous EP-wide agreement: either every EP rank enables Symm EP or all fall back to NCCL together.
+        if not _ep_all_reduce_min(pool is not None, ep_group):
+            pool = None
+            if init_exc is not None:
                 logger.warning(
-                    "[SymmNVLinkEP] disabled (falling back to NCCL): %s: %s",
-                    type(exc).__name__,
-                    exc,
+                    "[SymmNVLinkEP] rank %d disabled (unanimous EP fallback to NCCL): %s: %s",
+                    ep_rank,
+                    type(init_exc).__name__,
+                    init_exc,
+                )
+            elif ep_rank == 0:
+                logger.warning(
+                    "[SymmNVLinkEP] disabled on all EP ranks because a peer failed initialization "
+                    "(unanimous EP fallback to NCCL)."
                 )
             cls._pools[key] = None
             return None
+        assert pool is not None
         if ep_rank == 0:
             logger.info(
                 "[SymmNVLinkEP] enabled on ep_size=%d (dispatch_ctas=%d, combine_ctas=%d, "
@@ -1145,6 +1177,7 @@ class SymmEPState:
     meta_local: Optional[torch.Tensor] = None
     pending_slot_ids: Optional[torch.Tensor] = None
     dispatched_slot_ids: Optional[torch.Tensor] = None
+    has_pre_dispatched_slot_ids: bool = False
 
 
 def _resolve_symm_state(dispatcher_or_state, *, caller: str) -> SymmEPState:
@@ -1165,7 +1198,7 @@ def is_symm_nvlink_ep_enabled(
 ) -> bool:
     if os.getenv("MEGATRON_USE_SYMM_NVLINK_EP", "0") != "1":
         return False
-    if not HAVE_SYMM_MEM or dispatcher.ep_size <= 1 or dispatcher.tp_size != 1:
+    if dispatcher.ep_size <= 1 or dispatcher.tp_size != 1:
         return False
     cfg = dispatcher.config
     if (
@@ -1233,6 +1266,7 @@ def symm_dispatch_preprocess(
         topk_idx=topk_idx,
         slot_in_expert=slot_in_expert,
         pending_slot_ids=norm_slot_ids,
+        has_pre_dispatched_slot_ids=norm_slot_ids is not None,
     )
     return hidden_states.contiguous(), probs_tk.contiguous(), state
 

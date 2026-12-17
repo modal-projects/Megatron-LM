@@ -535,6 +535,11 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         """Whether the active MoE forward pass is running via Symmetric NVLink EP."""
         return self._symm_state is not None
 
+    @property
+    def has_pre_dispatched_symm_slot_ids(self) -> bool:
+        """Whether slot IDs were pre-attached via ``set_pending_symm_slot_ids()`` during ``dispatch_preprocess()``."""
+        return self._symm_state is not None and bool(self._symm_state.has_pre_dispatched_slot_ids)
+
     def set_pending_symm_slot_ids(self, slot_ids: Optional[torch.Tensor]) -> None:
         """Attach per-local-token ``slot_ids`` ``[T]`` for fused Symm NVLink EP transport.
 
