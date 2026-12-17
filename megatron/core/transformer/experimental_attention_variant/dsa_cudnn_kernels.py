@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 from typing import TYPE_CHECKING, Optional, Protocol, Tuple
 
 import torch
@@ -15,6 +16,10 @@ from megatron.core.transformer.experimental_attention_variant import (
     dsa_indexer_loss,
     dsa_layout,
     dsa_masking,
+)
+from megatron.core.transformer.experimental_attention_variant.dsa_topk import (
+    select_dsa_topk,
+    uses_external_topk,
 )
 from megatron.core.utils import get_pg_size, round_up_to_nearest_multiple
 
@@ -214,6 +219,9 @@ def run_fused_dsa_attention(
     ``use_fused_dsa_kernels`` before calling, so this hook assumes it was selected (matching
     the TileLang backend) and only validates that the requested shapes/layout are supported.
     """
+    external_topk = uses_external_topk(config)
+    if external_topk and (loss_coeff > 0 or not use_relu):
+        return None
     _assert_supported_indexer_scoring(use_relu)
     if (
         not absorbed_mla
@@ -296,6 +304,7 @@ def run_fused_dsa_attention(
         local_packed_cp_query_start=local_packed_cp_query_start,
         local_packed_cp_query_len=local_packed_cp_query_len,
         tp_group=getattr(pg_collection, "tp", None),
+        topk_config=config if external_topk else None,
         **packed_thd_kwargs,
     )
 
@@ -578,6 +587,7 @@ def _indexer_topk_from_score_chunks(
     indexer_ratio: int = _INDEXER_RATIO,
     score_seq_lens: Optional[Tensor] = None,
     bottom_right_key_start: Optional[int] = None,
+    topk_config: Optional["TransformerConfig"] = None,
 ) -> Tuple[Tensor, Optional[Tensor]]:
     b, sq, _idx_nh, _idx_hd = q_bshd.shape
     sk = k_bshd.size(1)
@@ -611,7 +621,63 @@ def _indexer_topk_from_score_chunks(
         score_chunk_seq_lens = (
             None if score_seq_lens is None else score_seq_lens[row_start:row_end].contiguous()
         )
-        if bottom_right_key_start is not None:
+        if topk_config is not None:
+            if score_seq_lens is not None:
+                raise RuntimeError(
+                    "Explicit fused DSA top-k requires contiguous causal query rows."
+                )
+            row_offset = (bottom_right_key_start or 0) + row_start
+            fwd_params = inspect.signature(_cudnn_dsa.indexer_forward_wrapper).parameters
+            if "q_causal_offsets" in fwd_params:
+                offset_kwargs = {
+                    "q_causal_offsets": (
+                        torch.full((b,), row_offset, dtype=torch.int32, device=q_bshd.device)
+                        if bottom_right_key_start is not None or row_start
+                        else None
+                    )
+                }
+                scores_chunk = _cudnn_dsa.indexer_forward_wrapper(
+                    q_chunk,
+                    score_k_bshd,
+                    w_chunk,
+                    ratio=indexer_ratio,
+                    sm_scale=_INDEXER_SOFTMAX_SCALE,
+                    **offset_kwargs,
+                )["scores"]
+            elif bottom_right_key_start is not None:
+                scores_chunk = _cudnn_dsa.indexer_forward_wrapper(
+                    q_chunk,
+                    score_k_bshd,
+                    w_chunk,
+                    ratio=indexer_ratio,
+                    sm_scale=_INDEXER_SOFTMAX_SCALE,
+                )["scores"]
+            elif row_start == 0 and row_end == sq:
+                scores_chunk = _cudnn_dsa.indexer_forward_wrapper(
+                    q_chunk,
+                    k_bshd,
+                    w_chunk,
+                    ratio=indexer_ratio,
+                    sm_scale=_INDEXER_SOFTMAX_SCALE,
+                )["scores"]
+            else:
+                if global_rows_k_bdk is None:
+                    global_rows_k_bdk = (
+                        k_bshd[:, :, 0, :].to(dtype=torch.float32).transpose(1, 2).contiguous()
+                    )
+                    global_rows_key_positions = torch.arange(sk, device=q_bshd.device)
+                scores_chunk = _compute_indexer_scores_chunk_with_global_rows(
+                    q_chunk,
+                    k_bshd,
+                    w_chunk,
+                    row_start=row_start,
+                    indexer_ratio=indexer_ratio,
+                    sm_scale=_INDEXER_SOFTMAX_SCALE,
+                    seq_lens=None,
+                    k_bdk=global_rows_k_bdk,
+                    key_positions=global_rows_key_positions,
+                )
+        elif bottom_right_key_start is not None:
             scores_chunk = _cudnn_dsa.indexer_forward_wrapper(
                 q_chunk, score_k_bshd, w_chunk, ratio=indexer_ratio, sm_scale=_INDEXER_SOFTMAX_SCALE
             )["scores"]
@@ -641,6 +707,20 @@ def _indexer_topk_from_score_chunks(
                 scores_chunk, starts[row_start:row_end], ends[row_start:row_end], key_positions_i64
             )
         scores_flat = scores_chunk.reshape(b * (row_end - row_start), score_sk).contiguous()
+        if topk_config is not None:
+            topk_indices = select_dsa_topk(scores_flat, chunk_topk_k, topk_config).view(
+                b, row_end - row_start, chunk_topk_k
+            )
+            topk_values = None
+            if return_topk_scores:
+                topk_values = scores_chunk.gather(-1, topk_indices.clamp(min=0).long())
+                topk_values = topk_values.masked_fill(topk_indices < 0, -torch.inf)
+            topk_indices, topk_values = _pad_topk_result(topk_indices, topk_values, topk_k)
+            indices_chunks.append(topk_indices)
+            if values_chunks is not None:
+                values_chunks.append(topk_values)
+            del scores_flat, scores_chunk
+            continue
         use_tie_break = _use_dense_indexer_topk_tie_break(scores_flat, chunk_topk_k)
         scores_for_topk = (
             _add_indexer_topk_tie_break(scores_flat, inplace=True) if use_tie_break else scores_flat
@@ -709,6 +789,7 @@ def _indexer_topk_multi_packed_cp_thd(
     packed_max_seqlen_k: int,
     cp_size: int,
     cp_rank: int,
+    topk_config: Optional["TransformerConfig"] = None,
 ) -> Tuple[Tensor, Optional[Tensor]]:
     """Run cuDNN's THD indexer on packed CP front/back query segments."""
     b, sq, _idx_nh, _idx_hd = q_bshd.shape
@@ -751,7 +832,7 @@ def _indexer_topk_multi_packed_cp_thd(
     )["scores"]
 
     segment_topk = min(topk_k, max_segment_k)
-    if segment_topk == max_segment_k:
+    if segment_topk == max_segment_k and topk_config is None:
         # Ranking is unnecessary when K covers every score column. This also
         # avoids cuDNN FE's vectorized-output restriction for large odd K.
         topk_indices = torch.arange(segment_topk, dtype=torch.int32, device=device).view(
@@ -760,12 +841,26 @@ def _indexer_topk_multi_packed_cp_thd(
         topk_scores = scores.view(1, sq, segment_topk) if return_topk_scores else None
         return _pad_topk_result(topk_indices, topk_scores, topk_k)
 
-    local_seq_lens = (ends - starts).clamp(max=max_segment_k).to(torch.int32).contiguous()
-    use_tie_break = _use_dense_indexer_topk_tie_break(scores, segment_topk)
-    scores_for_topk = _add_indexer_topk_tie_break(scores, inplace=True) if use_tie_break else scores
-    tk_result = _indexer_top_k_wrapper_chunked(
-        scores_for_topk, local_seq_lens, topk_k=segment_topk, return_topk_scores=return_topk_scores
-    )
+    use_tie_break = False
+    if topk_config is not None:
+        indices = select_dsa_topk(scores, segment_topk, topk_config)
+        tk_result = {"indices": indices, "values": None}
+        if return_topk_scores:
+            tk_result["values"] = scores.gather(-1, indices.clamp_min(0).long()).masked_fill(
+                indices < 0, -torch.inf
+            )
+    else:
+        local_seq_lens = (ends - starts).clamp(max=max_segment_k).to(torch.int32).contiguous()
+        use_tie_break = _use_dense_indexer_topk_tie_break(scores, segment_topk)
+        scores_for_topk = (
+            _add_indexer_topk_tie_break(scores, inplace=True) if use_tie_break else scores
+        )
+        tk_result = _indexer_top_k_wrapper_chunked(
+            scores_for_topk,
+            local_seq_lens,
+            topk_k=segment_topk,
+            return_topk_scores=return_topk_scores,
+        )
     topk_indices = tk_result["indices"].view(1, sq, segment_topk)
     topk_scores = None
     if return_topk_scores:
@@ -792,6 +887,7 @@ def _indexer_topk_single_packed_cp_segments(
     local_packed_cp_rank: int,
     local_packed_cp_query_start: int = 0,
     local_packed_cp_query_len: Optional[int] = None,
+    topk_config: Optional["TransformerConfig"] = None,
 ) -> Tuple[Tensor, Optional[Tensor]]:
     """Fast cuDNN top-k for one packed THD sequence split into CP front/back slices."""
     b, sq, _idx_nh, _idx_hd = q_bshd.shape
@@ -851,6 +947,7 @@ def _indexer_topk_single_packed_cp_segments(
             segment_topk,
             return_topk_scores,
             bottom_right_key_start=key_start + rel_start,
+            topk_config=topk_config,
         )
         topk_indices, topk_scores = _pad_topk_result(topk_indices, topk_scores, topk_k)
         indices_chunks.append(topk_indices)
@@ -1093,7 +1190,8 @@ def _indexer_topk_bshd(
     packed_max_seqlen_q: Optional[int] = None,
     packed_max_seqlen_k: Optional[int] = None,
     packed_cp_size: int = 1,
-) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
+    topk_config: Optional["TransformerConfig"] = None,
+) -> Tuple[Tensor, Optional[Tensor], Optional[Tensor]]:
     """BSHD-layout indexer scoring and top-K selection.
 
     Args:
@@ -1145,7 +1243,7 @@ def _indexer_topk_bshd(
         seq_lens = _causal_seq_lens(q_idx, _INDEXER_RATIO, sk).to(torch.int32).repeat(b)
         if not return_scores:
             topk_indices, topk_scores = _indexer_topk_from_score_chunks(
-                q_bshd, k_bshd, w_bsh, seq_lens, topk_k, return_topk_scores
+                q_bshd, k_bshd, w_bsh, seq_lens, topk_k, return_topk_scores, topk_config=topk_config
             )
         else:
             scores = _cudnn_dsa.indexer_forward_wrapper(
@@ -1165,6 +1263,7 @@ def _indexer_topk_bshd(
                 local_packed_cp_rank,
                 local_packed_cp_query_start,
                 local_packed_cp_query_len,
+                topk_config=topk_config,
             )
         elif (
             not return_scores
@@ -1173,6 +1272,10 @@ def _indexer_topk_bshd(
             and packed_cu_seqlens_k is not None
             and packed_max_seqlen_q is not None
             and packed_max_seqlen_k is not None
+            and (
+                topk_config is None
+                or (local_packed_cp_query_start == 0 and local_packed_cp_query_len in (None, sq))
+            )
         ):
             topk_indices, topk_scores = _indexer_topk_multi_packed_cp_thd(
                 q_bshd,
@@ -1188,8 +1291,15 @@ def _indexer_topk_bshd(
                 packed_max_seqlen_k,
                 packed_cp_size,
                 local_packed_cp_rank,
+                topk_config=topk_config,
             )
         elif not return_scores:
+            if topk_config is not None and not (packed_cp_size == 1 and sq == sk):
+                raise RuntimeError(
+                    "Explicit fused DSA top-k does not support this query-position layout "
+                    "(including TP-local multi-sequence packed CP slices). Select "
+                    "dsa_kernel_backend='none' or attention_backend='unfused' for reference scoring."
+                )
             topk_indices, topk_scores = _indexer_topk_from_score_chunks(
                 q_bshd,
                 k_bshd,
@@ -1201,7 +1311,10 @@ def _indexer_topk_bshd(
                 ends=ends,
                 key_positions_i64=key_positions_i64,
                 indexer_ratio=_INDEXER_RATIO,
-                score_seq_lens=ends,
+                score_seq_lens=(
+                    None if topk_config is not None and packed_cp_size == 1 and sq == sk else ends
+                ),
+                topk_config=topk_config,
             )
         else:
             # This branch runs only when ``starts`` is set; normalize_varlen_bounds then
@@ -1221,6 +1334,8 @@ def _indexer_topk_bshd(
 
     # Top-K selection via the TRT-LLM CuTe-DSL radix kernel.
     if topk_indices is None:
+        if topk_config is not None:
+            raise RuntimeError("External DSA top-k with fused indexer loss is unsupported.")
         n_rows = b * sq
         scores_flat = scores.reshape(n_rows, sk).contiguous()
         use_tie_break = _use_dense_indexer_topk_tie_break(scores_flat, topk_k)
@@ -1244,6 +1359,11 @@ def _indexer_topk_bshd(
             topk_scores = topk_scores.view(b, sq, topk_k)
             if use_tie_break:
                 topk_scores = _remove_indexer_topk_tie_break(topk_scores, topk_indices, sk)
+
+    if topk_config is not None and not return_scores and not return_topk_scores:
+        # Keep the original selector order for cross-layer sharing. Attention
+        # prepares and sorts a private copy, without altering this tensor.
+        return _pad_topk_result(topk_indices, None, topk)[0], None, None
 
     if return_topk_scores:
         topk_scores = topk_scores.to(dtype=torch.float32)
@@ -1330,7 +1450,8 @@ def run_fused_qk_topk(
     local_packed_cp_query_len: Optional[int] = None,
     packed_seq_params: Optional["PackedSeqParams"] = None,
     cp_size: int = 1,
-) -> Optional[Tuple[Tensor, Tensor]]:
+    topk_config: Optional["TransformerConfig"] = None,
+) -> Optional[Tuple[Tensor, Optional[Tensor]]]:
     """Run the cuDNN fused indexer and return top-k indices for split DSA."""
     _assert_supported_indexer_scoring(use_relu)
     del block_size
@@ -1369,6 +1490,7 @@ def run_fused_qk_topk(
         packed_max_seqlen_q=packed_max_seqlen_q,
         packed_max_seqlen_k=packed_max_seqlen_k,
         packed_cp_size=cp_size,
+        topk_config=topk_config,
     )
     return topk_indices, topk_length
 
@@ -2146,6 +2268,7 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
         packed_max_seqlen_k: Optional[int],
         packed_cp_size: int,
         tp_group,
+        topk_config: Optional["TransformerConfig"] = None,
     ) -> Tuple[Tensor, Tensor]:
         """Fused forward: indexer scoring, sparse attention, KL loss, and indexer backward."""
         _ensure_dsa_namespace()
@@ -2183,6 +2306,7 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
             packed_max_seqlen_q=packed_max_seqlen_q,
             packed_max_seqlen_k=packed_max_seqlen_k,
             packed_cp_size=packed_cp_size,
+            topk_config=topk_config,
         )
 
         prepared_topk_length = (
@@ -2284,7 +2408,8 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
         ctx.d = d
         ctx.skv = skv
         ctx.all_sparse_bwd_rows_nonempty = (
-            query_valid_rows is None
+            topk_config is None
+            and query_valid_rows is None
             and use_local_indexer_varlen
             and varlen_starts is not None
             and varlen_ends is not None
@@ -2345,13 +2470,14 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
         #   use_local_indexer_varlen, single_packed_thd_sequence,
         #   local_packed_cp_rank, local_packed_cp_query_start,
         #   local_packed_cp_query_len, packed_cu_seqlens_q, packed_cu_seqlens_k,
-        #   packed_max_seqlen_q, packed_max_seqlen_k, packed_cp_size, tp_group.
+        #   packed_max_seqlen_q, packed_max_seqlen_k, packed_cp_size, tp_group, topk_config.
         return (
             grad_query,
             grad_kv_full,
             grad_q_indexer,
             grad_k_indexer,
             grad_weights,
+            None,
             None,
             None,
             None,
@@ -2640,6 +2766,7 @@ def fused_indexer_sparse_attn(
     packed_max_seqlen_k: Optional[int] = None,
     packed_cp_size: int = 1,
     tp_group=None,
+    topk_config: Optional["TransformerConfig"] = None,
 ) -> Tuple[Tensor, Tensor]:
     """Fused DSv3.2 indexer, sparse attention, and optional indexer loss.
 
@@ -2689,6 +2816,7 @@ def fused_indexer_sparse_attn(
         packed_max_seqlen_k,
         packed_cp_size,
         tp_group,
+        topk_config,
     )
 
 
