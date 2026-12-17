@@ -359,6 +359,18 @@ class TopKRouter(Router):
         if self.config.moe_enable_routing_replay:
             self.router_replay = RouterReplay(is_mtp_layer=self.is_mtp_layer)
 
+        # miles rollout routing replay (R3): register this router so the miles
+        # routing_replay_manager can record/replay sglang rollout routing during
+        # training. No-op (early return) unless miles enables the manager.
+        # Replay only records main-decoder MoE layers; an MTP router would pop from an empty stream.
+        if not self.is_mtp_layer:
+            try:
+                from miles.utils.replay_base import routing_replay_manager
+            except ImportError:
+                routing_replay_manager = None
+            if routing_replay_manager is not None:
+                routing_replay_manager.register_to_module(self, "routing_replay")
+
     def set_layer_number(self, layer_number: int):
         """Set the layer number and initialize hash routing for eligible layers."""
         super().set_layer_number(layer_number)
@@ -1386,6 +1398,7 @@ class TopKRouter(Router):
                 expert_bias=self.expert_bias,
                 fused=fused,
                 router_replay=self.router_replay,
+                is_mtp=self.is_mtp_layer,
                 topk_indices=topk_indices,
                 dense_output=dense_output and not fused,
             )
@@ -1765,6 +1778,7 @@ class InferenceTopKRouter(TopKRouter):
             expert_bias=self.expert_bias,
             fused=self.config.moe_router_fusion,
             router_replay=self.router_replay,
+            is_mtp=self.is_mtp_layer,
             dense_output=True,
             precomputed_indices=precomputed_indices,
             allow_batch_invariant_sigmoid_topk=self.routing_type != "quantile_balancing",
