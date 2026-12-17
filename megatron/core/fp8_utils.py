@@ -912,9 +912,14 @@ if HAVE_TE:
 
         need_fp8_context = config.fp8 if not is_init else config.fp8_param
 
-        if not need_fp8_context or is_first_last_bf16_layer(config, layer_no):
-            # bf16 training or bf16 layer in fp8 training
+        if not need_fp8_context:
+            # bf16 training
             fp8_context = nullcontext()
+        elif is_first_last_bf16_layer(config, layer_no):
+            # Explicitly disable any enclosing fp8_model_init / fp8_autocast (e.g. Miles
+            # model_provider outer fp8_model_init) so first/last BF16 layers keep BF16 params
+            # and never hit quantized-weight dequantize fallback under GTP/EGTP.
+            fp8_context = get_fp8_disabled_context(config, is_init=is_init)
         else:
             # fp8 training and this layer_no is in fp8
             fp8_recipe = get_fp8_recipe(config)
