@@ -2,6 +2,7 @@
 
 import logging
 import math
+import os
 import weakref
 from contextlib import contextmanager
 from typing import Optional
@@ -9,6 +10,7 @@ from typing import Optional
 import torch
 
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
+from ..fp8_utils import is_float8tensor, is_grouped_mxfp8tensor, is_mxfp8tensor
 from ..optimizer.param_layout import FullParamLayout
 from ..process_groups_config import ProcessGroupCollection
 from ..transformer.cuda_graphs import is_graph_capturing
@@ -218,12 +220,28 @@ class DistributedDataParallel(_BaseDataParallel):
         self.param_to_bucket_group = {}
 
         # Collect all trainable parameters.
+        # Under MEGATRON_ALLOW_FROZEN_FP8_PARAM=1 without DistOpt (e.g. GTP + Multi-LoRA
+        # where SlotOptimizer replaces DistOpt), FP8/MXFP8 primary base weights must stay
+        # frozen (requires_grad=False) so their quantized scales remain valid while only
+        # BF16/FP32 adapter parameters enter DDP grad buffers.
+        guard_frozen_fp8 = (
+            not self.ddp_config.use_distributed_optimizer
+            and os.environ.get("MEGATRON_ALLOW_FROZEN_FP8_PARAM") == "1"
+        )
         param_to_name = {}
         self.params_with_grad = []
         all_params = []
         for name, param in self.module.named_parameters():
             if not param.requires_grad:
                 continue
+            if guard_frozen_fp8 and (
+                is_float8tensor(param) or is_mxfp8tensor(param) or is_grouped_mxfp8tensor(param)
+            ):
+                raise ValueError(
+                    f"MEGATRON_ALLOW_FROZEN_FP8_PARAM=1 without use_distributed_optimizer requires "
+                    f"FP8/MXFP8 primary weights to be frozen (requires_grad=False), but trainable "
+                    f"parameter {name!r} has quantized storage; keep trainable adapters in BF16/FP32."
+                )
 
             # Track params with grad to enable direct setting
             # of param.grad_added_to_main_grad

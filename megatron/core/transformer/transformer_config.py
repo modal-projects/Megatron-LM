@@ -2292,6 +2292,8 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
+        if os.environ.get("MEGATRON_DISABLE_FP8_WEIGHT_CACHE") == "1":
+            self.disable_parameter_transpose_cache = True
         if self.rmsnorm_impl not in ("te", "liger"):
             raise ValueError(f"rmsnorm_impl must be 'te' or 'liger', not {self.rmsnorm_impl!r}.")
         for unsupported, requirement in (

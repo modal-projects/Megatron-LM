@@ -970,9 +970,18 @@ def validate_args(args, defaults={}):
     args.megatron_fsdp_main_grads_dtype = map_dtype(args.megatron_fsdp_main_grads_dtype)
     args.megatron_fsdp_grad_comm_dtype = map_dtype(args.megatron_fsdp_grad_comm_dtype)
 
+    allow_frozen_fp8_param = os.environ.get("MEGATRON_ALLOW_FROZEN_FP8_PARAM") == "1"
     if args.fp8_param_gather:
-        assert args.use_distributed_optimizer or args.use_torch_fsdp2 or args.use_megatron_fsdp or not torch.is_grad_enabled(), \
-            '--fp8-param-gather only supported with distributed optimizer, torch fsdp2, megatron fsdp, or inference mode'
+        assert (
+            args.use_distributed_optimizer
+            or args.use_torch_fsdp2
+            or args.use_megatron_fsdp
+            or not torch.is_grad_enabled()
+            or allow_frozen_fp8_param
+        ), (
+            '--fp8-param-gather only supported with distributed optimizer, torch fsdp2, '
+            'megatron fsdp, inference mode, or MEGATRON_ALLOW_FROZEN_FP8_PARAM=1'
+        )
 
     if args.fp4_param_gather:
         assert args.use_distributed_optimizer or args.use_torch_fsdp2 or args.use_megatron_fsdp or not torch.is_grad_enabled(), \
@@ -1082,11 +1091,15 @@ def validate_args(args, defaults={}):
     # MXFP8Tensor), so their all-gather always goes through the grad buffer; FSDP keeps its own
     # buffers. The flag is therefore derived rather than chosen.
     use_fsdp = args.use_megatron_fsdp or args.use_torch_fsdp2
+    frozen_fp8_no_dist_opt = (
+        allow_frozen_fp8_param and not args.use_distributed_optimizer and not use_fsdp
+    )
     fp8_mxfp8_param_ag = (
         args.fp8 is not None
         and args.fp8_recipe == 'mxfp8'
         and args.fp8_param_gather
         and not use_fsdp
+        and not frozen_fp8_no_dist_opt
     )
     # In an FP4 model the MXFP8 params come from a quant_recipe entry (fp8_param) that args cannot
     # see, so the explicit flag is honored there.
