@@ -562,6 +562,12 @@ class OptimizerConfig:
     """Seed for stochastic main params rounding. Rounding is a deterministic function of
     (main param value, element index, seed), so no RNG state needs to be checkpointed."""
 
+    defer_main_param_initialization: bool = False
+    """Release each mixed-precision main shard's storage during construction.
+
+    An external backend must initialize the shards before use.
+    """
+
     ################
     # Miscellaneous
     ################
