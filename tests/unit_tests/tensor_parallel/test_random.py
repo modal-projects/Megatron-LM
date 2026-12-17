@@ -18,6 +18,7 @@ from megatron.core.tensor_parallel.random import (
     convert_cuda_rng_state,
     cudagraph_needs_generator_registration,
     get_cuda_rng_tracker,
+    is_checkpointing,
     is_graph_safe_cuda_rng_tracker,
     model_parallel_cuda_manual_seed,
 )
@@ -291,6 +292,24 @@ def test_checkpoint_distributes_saved_input_over_the_given_tp_group():
         assert torch.equal(x.grad, 2 * full * scale)
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_checkpoint_no_grad_does_not_checkpoint():
+    seen = []
+
+    def test_forward(x):
+        seen.append(is_checkpointing())
+        return x * 2
+
+    x = torch.ones(4, device="cuda", requires_grad=True)
+    with torch.no_grad():
+        output = checkpoint(test_forward, False, x)
+    assert seen == [False]
+    assert torch.equal(output, torch.ones(4, device="cuda") * 2)
+
+    checkpoint(test_forward, False, x).sum().backward()
+    # forward, then the recompute in backward
+    assert seen == [False, True, True]
 
 
 def test_checkpoint_without_output():
