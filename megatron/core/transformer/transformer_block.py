@@ -215,10 +215,15 @@ class TransformerBlockSubmodules:
             defines a complete transformer layer (e.g., self-attention, feed-forward network).
         layer_norm (Optional[Union[ModuleSpec, torch.nn.Module]], optional): Specification
             or instance of the layer normalization to be applied.
+        hc_head_contraction (ModuleSpec | type | None, optional): Model-specific mHC output
+            contraction ``[s, b, n*C] -> [s, b, C]`` applied before the final layer norm,
+            called as ``module(hidden_states)`` and owning its own parameters. ``None``
+            keeps the built-in output contraction.
     """
 
     layer_specs: Optional[List[ModuleSpec]] = None
     layer_norm: LayerNormBuilder | None = None
+    hc_head_contraction: ModuleSpec | type | None = None
 
 
 def _get_block_submodules(
@@ -412,8 +417,15 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
             )
+            self.hc_head_contraction = (
+                build_module(self.submodules.hc_head_contraction, config=self.config)
+                if self.config.enable_mhc_connections
+                and self.submodules.hc_head_contraction is not None
+                else None
+            )
         else:
             self.final_layernorm = None  # Either this or nn.Identity
+            self.hc_head_contraction = None
 
         if self.config.inference_fuse_tp_communication:
             self._setup_fused_tp_communication()
@@ -771,9 +783,12 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
         # Only contract if the final layer norm is in this stage
         if self.config.enable_mhc_connections and self.has_final_layernorm_in_this_stage():
-            hidden_states = HyperConnectionModule.output_contract(
-                hidden_states, self.mhc_num_residual_streams
-            )  # [s, b, n*C] -> [s, b, C]
+            if self.hc_head_contraction is not None:
+                hidden_states = self.hc_head_contraction(hidden_states)
+            else:
+                hidden_states = HyperConnectionModule.output_contract(
+                    hidden_states, self.mhc_num_residual_streams
+                )  # [s, b, n*C] -> [s, b, C]
 
         # Final layer norm.
         if self.final_layernorm is not None:
