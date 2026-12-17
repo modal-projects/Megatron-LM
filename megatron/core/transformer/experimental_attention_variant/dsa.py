@@ -212,6 +212,7 @@ def _run_sparse_attention(
     varlen_ends: Optional[torch.Tensor],
     key_positions: Optional[torch.Tensor],
     topk_length: Optional[torch.Tensor] = None,
+    return_latent: bool = False,
 ) -> torch.Tensor:
     """Run sparse attention for absorbed and non-absorbed MLA paths."""
     if absorbed_mla:
@@ -220,7 +221,7 @@ def _run_sparse_attention(
             raise RuntimeError(
                 "Invalid kv_lora_rank for absorbed-MLA DSAttention sparse attention."
             )
-        if up_v_weight is None:
+        if up_v_weight is None and not return_latent:
             raise RuntimeError(
                 "Absorbed DSAttention requires up_v_weight for latent-to-value projection."
             )
@@ -255,7 +256,8 @@ def _run_sparse_attention(
                 key_positions=key_positions,
             )
         assert output is not None
-        output = torch.einsum("sbhc,hdc->sbhd", output, up_v_weight).contiguous()
+        if not return_latent:
+            output = torch.einsum("sbhc,hdc->sbhd", output, up_v_weight).contiguous()
         output = output.view(output.size(0), output.size(1), -1)
         return output
 
@@ -3065,6 +3067,7 @@ class DSAttention(MegatronModule):
         attention_bias: torch.Tensor = None,
         packed_seq_params: PackedSeqParams = None,
         up_v_weight: Optional[torch.Tensor] = None,
+        return_latent: bool = False,
     ):
         """
         Forward pass for Sparse Attention.
@@ -3112,9 +3115,9 @@ class DSAttention(MegatronModule):
                 f"query_hdim={query.size(-1)}, key_hdim={key.size(-1)}, key_heads={key.size(2)}, "
                 f"expected_absorbed_dim={expected_absorbed_dim}"
             )
-        if up_v_weight is not None and not absorbed_mla:
+        if (up_v_weight is not None or return_latent) and not absorbed_mla:
             raise RuntimeError(
-                "DSAttention received up_v_weight but absorbed layout was not detected. "
+                "DSAttention requested absorbed V projection but absorbed layout was not detected. "
                 f"query_hdim={query.size(-1)}, key_hdim={key.size(-1)}, key_heads={key.size(2)}, "
                 f"expected_absorbed_dim={expected_absorbed_dim}"
             )
@@ -3482,7 +3485,7 @@ class DSAttention(MegatronModule):
         # path computes its own per-token top-k and does NOT implement pool-granular
         # selection / key compression / tail-append. Bypass it so the Python kpool
         # top-k path below runs instead (mirrors DSAIndexer.forward_with_scores).
-        if use_fused_kernels and not self.index_share and not _is_kpool:
+        if use_fused_kernels and not self.index_share and not _is_kpool and not return_latent:
             assert q is not None and k is not None and weights is not None
             fused_output = dsa_kernels.run_fused_dsa_attention(
                 config=self.config,
@@ -3702,6 +3705,7 @@ class DSAttention(MegatronModule):
         # Run sparse attention kernel
         # ===================================
         output = _run_sparse_attention(
+            return_latent=return_latent,
             absorbed_mla=absorbed_mla,
             query=query,
             key=key,
