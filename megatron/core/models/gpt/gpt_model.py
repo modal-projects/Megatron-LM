@@ -706,6 +706,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         output_processor: Optional[Callable[..., Any]] = None,
         output_processor_context: Optional[Any] = None,
         cp_batch: Optional[ContextParallelBatch] = None,
+        witness_ids: Optional[Tensor] = None,
     ) -> Any:
         """Forward function of the GPT Model This function passes the input tensors
         through the embedding layer, and then the decoder and finally into the post
@@ -759,6 +760,14 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
 
         rotary_pos_cos_sin = preproc_output[6] if len(preproc_output) == 7 else None
 
+        if witness_ids is not None and hasattr(self, "local_head_witness"):
+            if decoder_input is not None:
+                decoder_input = self.local_head_witness(witness_ids, decoder_input)
+            else:
+                self.decoder.input_tensor = self.local_head_witness(
+                    witness_ids, self.decoder.input_tensor
+                )
+
         # Run decoder.
         backbone_context = (
             torch.no_grad()
@@ -779,6 +788,9 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 padding_mask=padding_mask,
                 **(extra_block_kwargs or {}),
             )
+
+        if witness_ids is not None and hasattr(self, "local_tail_witness"):
+            hidden_states = self.local_tail_witness(witness_ids, hidden_states)
 
         return self._postprocess(
             hidden_states=hidden_states,
