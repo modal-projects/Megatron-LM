@@ -504,6 +504,8 @@ def core_transformer_config_from_args(args, config_class=None):
         normalize_dsv4_hybrid_csa_compress_ratios(args, kw_args, pattern)
 
     kw_args['inference_sampling_seed'] = args.seed
+    kw_args['post_self_attn_layernorm'] = getattr(args, 'post_self_attn_layernorm', False)
+    kw_args['post_mlp_layernorm'] = getattr(args, 'post_mlp_layernorm', False)
 
     # handle quantization config
     # NOTE: Kitchen arguments are only added to the namespace when
