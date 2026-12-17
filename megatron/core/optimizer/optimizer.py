@@ -5,6 +5,7 @@
 import copy
 import logging
 import math
+import os
 import warnings
 from abc import ABC, abstractmethod
 from itertools import chain
@@ -1435,6 +1436,11 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                     if not getattr(model_param, 'requantized_by_layer_wise_gather', False):
                         quantized_params.append(model_param)
                         values.append(main_param.detach().to(torch.bfloat16))
+                    continue
+                if os.getenv("OPEN_TRAINING_BF16_STOCHASTIC_ROUNDING_FLAG", "0") == "1":
+                    from miles.utils.bf16_stochastic_rounding import stochastic_round_main_param
+
+                    stochastic_round_main_param(self, main_param, model_param)
                     continue
                 model_data.append(model_param.data)
                 main_data.append(main_param.data)
