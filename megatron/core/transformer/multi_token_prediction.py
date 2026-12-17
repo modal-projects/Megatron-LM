@@ -1360,7 +1360,7 @@ def process_mtp_loss(
         if kd_loss is not None:
             head_loss = head_loss + config.mtp_kl_loss_weight * kd_loss
         correct = total = None
-        if is_training:
+        if is_training and torch.is_grad_enabled():
             correct, total = _compute_mtp_acceptance_counts(
                 mtp_logits, head_labels, layer_loss_mask, tp_group=tp_group, preds=mtp_preds
             )
@@ -1469,7 +1469,7 @@ def process_mtp_loss(
             normalization_tokens = num_tokens
         safe_normalization_tokens = normalization_tokens.clamp(min=1)
 
-        if is_training:
+        if is_training and torch.is_grad_enabled():
             # Logging only: detach so nothing here keeps this head's graph alive.
             combined_sum = getattr(config, "mtp_ce_loss_weight", 1.0) * ce_sum if ce_enabled else 0
             if kd_enabled:
