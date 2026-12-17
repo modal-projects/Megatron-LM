@@ -52,6 +52,16 @@ from megatron.core.transformer.moe.moe_utils import (
     unpermute,
 )
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
+from megatron.core.transformer.moe.symm_nvlink_ep import (
+    get_symm_dispatched_slot_ids,
+    get_symm_token_to_row_metadata,
+    is_symm_nvlink_ep_enabled,
+    release_symm_nvlink_ep_pools,
+    symm_dispatch_preprocess,
+    symm_dispatch_slot_ids,
+    symm_token_combine,
+    symm_token_dispatch,
+)
 from megatron.core.transformer.moe.virtual_expert_load_balancer import VirtualExpertLoadBalancer
 from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -508,6 +518,10 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             self.cudagraph_attrs.append('batch_invariant_inverse_permutation_mapping')
 
         self.shared_experts = None
+        self.reversed_local_input_permutation_mapping = None
+        self._symm_state = None
+        self._pending_symm_slot_ids = None
+        self.symm_dispatched_slot_ids = None
 
     def set_shared_experts(self, shared_experts):
         """Set shared expert to the dispatcher."""
@@ -515,6 +529,42 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         if shared_experts.use_shared_expert_gate:
             self.cudagraph_attrs.append('shared_experts.gate_score')
         self.cudagraph_attrs.append('shared_experts.cached_fc1_input')
+
+    @property
+    def is_symm_nvlink_ep_active(self) -> bool:
+        """Whether the active MoE forward pass is running via Symmetric NVLink EP."""
+        return self._symm_state is not None
+
+    def set_pending_symm_slot_ids(self, slot_ids: Optional[torch.Tensor]) -> None:
+        """Attach per-local-token ``slot_ids`` ``[T]`` for fused Symm NVLink EP transport.
+
+        When set before ``dispatch_preprocess()``, the fused Symm dispatch kernel pushes
+        ``slot_ids`` alongside activations/probs/metadata with zero extra NVLink barriers, and
+        exposes the expert-major result via ``get_symm_dispatched_slot_ids()`` and
+        ``self.symm_dispatched_slot_ids``. Automatically cleared on every ``dispatch_preprocess()``
+        and ``combine_postprocess()``.
+        """
+        self._pending_symm_slot_ids = slot_ids
+
+    def symm_dispatch_slot_ids(self, slot_ids: torch.Tensor) -> torch.Tensor:
+        """Transport per-local-token ``slot_ids`` ``[T]`` into active Symm EP expert-major order.
+
+        Collective across the EP group; must be called after ``token_dispatch()`` completes while
+        ``is_symm_nvlink_ep_active`` is ``True``.
+        """
+        return symm_dispatch_slot_ids(self, slot_ids)
+
+    def get_symm_dispatched_slot_ids(self, *, require: bool = True) -> Optional[torch.Tensor]:
+        """Return expert-major ``slot_ids`` ``[M_recv]`` transported for the active Symm EP pass.
+
+        Raises ``RuntimeError`` when ``require=True`` and Symm EP is inactive or slot transport
+        was not invoked via ``set_pending_symm_slot_ids()`` or ``symm_dispatch_slot_ids()``.
+        """
+        return get_symm_dispatched_slot_ids(self, require=require)
+
+    def get_symm_token_to_row_metadata(self) -> dict:
+        """Return active Symm NVLink EP token-to-row placement metadata after ``token_dispatch()``."""
+        return get_symm_token_to_row_metadata(self)
 
     def preprocess(self, routing_map: torch.Tensor) -> torch.Tensor:
         """
@@ -663,6 +713,31 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         assert routing_map.dim() == 2, "Expected 2D tensor for token2expert mask"
         assert routing_map.dtype == torch.bool, "Expected bool tensor for mask"
         hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
+        pending_slot_ids = self._pending_symm_slot_ids
+        self._pending_symm_slot_ids = None
+        self.symm_dispatched_slot_ids = None
+        if is_symm_nvlink_ep_enabled(self, hidden_states, probs):
+            self.hidden_shape_before_permute = hidden_states.shape
+            # Clear stale All-to-All permutation metadata so unadapted callers fail loudly
+            # instead of silently reading tensors from a prior non-Symm step.
+            self.reversed_local_input_permutation_mapping = None
+            self.input_splits = None
+            self.output_splits = None
+            self.output_splits_tp = None
+            self.num_global_tokens_per_local_expert = None
+            self.num_out_tokens = None
+            if self.shared_experts is not None:
+                self.shared_experts.pre_forward_comm(hidden_states.view(self.hidden_shape))
+            h_in, p_tk, self._symm_state = symm_dispatch_preprocess(
+                self,
+                hidden_states,
+                routing_map,
+                probs,
+                pending_slot_ids=pending_slot_ids,
+            )
+            self.tokens_per_expert = None
+            return h_in, p_tk
+        self._symm_state = None
 
         if self.config.moe_router_padding_for_quantization:
             pad_multiple = get_align_size_for_quantization(self.config)
@@ -713,6 +788,17 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         Returns:
             A tuple of tokens and probabilities after All-to-All.
         """
+        if self._symm_state is not None:
+            if self.shared_experts is not None:
+                self.shared_experts.wait_current_stream()
+            global_input_tokens, global_probs = symm_token_dispatch(
+                permutated_local_input_tokens, permuted_probs, self._symm_state
+            )
+            self.tokens_per_expert = self._symm_state.tokens_per_expert_cpu
+            self.symm_dispatched_slot_ids = self._symm_state.dispatched_slot_ids
+            if self.shared_experts is not None:
+                self.shared_experts.linear_fc1_forward_and_act(global_input_tokens)
+            return global_input_tokens, global_probs
         # Make sure the shared experts fc1 is overlapped with dispatch A2A
         # when CUDA_DEVICE_MAX_CONNECTIONS>1.
         if self.shared_experts is not None:
@@ -757,6 +843,10 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         Returns:
             A tuple of processed tokens, token counts per expert, and processed probabilities.
         """
+        if self._symm_state is not None:
+            tokens_per_expert = self._symm_state.tokens_per_expert_cpu
+            self.tokens_per_expert = None
+            return global_input_tokens, tokens_per_expert, global_probs
         if self.tp_size > 1:
             if self.output_splits_tp is None:
                 output_split_sizes = None
@@ -818,6 +908,8 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         This may involve un-sorting tokens and a Reduce-Scatter in the tensor
         parallel dimension.
         """
+        if self._symm_state is not None:
+            return hidden_states
         # Unpermutation 2: Unsort tokens by local expert.
         if self.num_local_experts > 1:
             if self.drop_and_pad:
@@ -874,6 +966,14 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         Returns:
             Tokens after the All-to-All communication for combining.
         """
+        if self._symm_state is not None:
+            if self.shared_experts is not None:
+                self.shared_experts.wait_current_stream()
+            output = symm_token_combine(hidden_states, self._symm_state)
+            if self.shared_experts is not None:
+                self.shared_experts.linear_fc2_forward(output)
+                self.shared_experts.post_forward_comm()
+            return output
         # Make sure the shared experts fc2 is not overlapped with routed experts fc1
         # when CUDA_DEVICE_MAX_CONNECTIONS>1.
         if self.shared_experts is not None:
@@ -907,6 +1007,16 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             The final MoE layer output reshaped to its original dimensions.
         """
 
+        if self._symm_state is not None:
+            self._symm_state = None
+            self.symm_dispatched_slot_ids = None
+            self._pending_symm_slot_ids = None
+            self.routing_map = None
+            output = permutated_local_input_tokens.view(self.hidden_shape)
+            if self.shared_experts is not None:
+                output += self.shared_experts.get_output()
+            self.probs = None
+            return output
         # Unpermutation 1: AlltoAll output to output
         if self.config.moe_combine_in_fp32:
             assert not self.config.moe_permute_fusion
@@ -2248,6 +2358,7 @@ def nccl_ep_release_context() -> None:
 # This module imports fused_a2a, which registered nccl_ep_finalize first, so teardown
 # drops the symm buffers before NCCL EP finalizes, as nccl_ep_release_context() does.
 register_model_parallel_teardown(TeardownStage.RELEASE_COMMUNICATION, _release_nccl_ep_symm_buffers)
+register_model_parallel_teardown(TeardownStage.RELEASE_COMMUNICATION, release_symm_nvlink_ep_pools)
 
 
 class MoEFlexTokenDispatcher(MoETokenDispatcher):
