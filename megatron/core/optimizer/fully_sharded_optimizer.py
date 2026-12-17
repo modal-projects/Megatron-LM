@@ -3,7 +3,9 @@
 """MCore optimizer wrapper for experimental Megatron-FSDP v2."""
 
 from functools import partial
-from typing import Any, Callable, List, Optional, override
+from typing import Any, Callable, List, Optional
+
+from typing_extensions import override  # typing.override is 3.12+; backport for Python 3.11
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh

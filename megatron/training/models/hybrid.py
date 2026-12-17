@@ -2,7 +2,9 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, Literal, Sequence, override
+from typing import Any, Callable, ClassVar, Literal, Sequence
+
+from typing_extensions import override  # typing.override is 3.12+; backport for Python 3.11
 
 import torch
 
