@@ -5,6 +5,7 @@
 import gc
 import itertools
 import logging
+import os
 import re
 from collections import ChainMap, defaultdict
 from dataclasses import replace
@@ -3334,6 +3335,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         # NVFP4 params are quantized in the above "quantize_nvfp4_param_shard"
                         # function.
                         continue
+                    elif os.getenv("OPEN_TRAINING_BF16_STOCHASTIC_ROUNDING_FLAG", "0") == "1":
+                        from miles.utils.bf16_stochastic_rounding import stochastic_round_main_param
+
+                        stochastic_round_main_param(self, shard_main_param, shard_model_param)
                     else:
                         rounding.round(
                             shard_model_param.data,
